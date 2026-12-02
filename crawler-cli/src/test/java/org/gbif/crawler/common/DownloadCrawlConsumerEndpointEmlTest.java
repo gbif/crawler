@@ -204,6 +204,49 @@ public class DownloadCrawlConsumerEndpointEmlTest {
   }
 
   @Test
+  public void testEmlIsKeptWhenArchiveIsOnlySlightlyMoreRecent() {
+    // IPT writes the EML and then the archive in one publication, seconds apart
+    UUID datasetKey = UUID.randomUUID();
+
+    consumer()
+        .downloadEndpointEml(
+            archiveRepository,
+            datasetKey,
+            crawlJob(datasetKey, baseUrl + "/eml-2024.xml"),
+            EML_LAST_MODIFIED + 8_000);
+
+    assertTrue(EndpointEml.find(archiveRepository, datasetKey, 2).isPresent());
+  }
+
+  @Test
+  public void testEmlIsKeptWhenArchiveIsNewerByExactlyTheTolerance() {
+    UUID datasetKey = UUID.randomUUID();
+
+    consumer()
+        .downloadEndpointEml(
+            archiveRepository,
+            datasetKey,
+            crawlJob(datasetKey, baseUrl + "/eml-2024.xml"),
+            EML_LAST_MODIFIED + DownloadCrawlConsumer.ARCHIVE_NEWER_TOLERANCE_MS);
+
+    assertTrue(EndpointEml.find(archiveRepository, datasetKey, 2).isPresent());
+  }
+
+  @Test
+  public void testEmlIsDroppedWhenArchiveIsNewerByMoreThanTheTolerance() {
+    UUID datasetKey = UUID.randomUUID();
+
+    consumer()
+        .downloadEndpointEml(
+            archiveRepository,
+            datasetKey,
+            crawlJob(datasetKey, baseUrl + "/eml-2024.xml"),
+            EML_LAST_MODIFIED + DownloadCrawlConsumer.ARCHIVE_NEWER_TOLERANCE_MS + 1_000);
+
+    assertFalse(EndpointEml.find(archiveRepository, datasetKey, 2).isPresent());
+  }
+
+  @Test
   public void testEmlIsKeptWhenMoreRecentThanArchive() {
     UUID datasetKey = UUID.randomUUID();
 

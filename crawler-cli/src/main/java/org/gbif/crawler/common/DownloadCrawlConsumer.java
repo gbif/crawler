@@ -59,6 +59,13 @@ public abstract class DownloadCrawlConsumer extends CrawlConsumer {
 
   private static final MetricRegistry METRIC_REGISTRY = new MetricRegistry();
 
+  /**
+   * How much later the archive's Last-Modified must be than the EML endpoint's for the archive
+   * metadata to win. Publishers like the IPT write the EML and the archive in one publication,
+   * with the archive finished seconds to minutes later; that must not count as a newer archive.
+   */
+  static final long ARCHIVE_NEWER_TOLERANCE_MS = 24L * 60 * 60 * 1000;
+
   private final Counter startedDownloads =
     METRIC_REGISTRY.counter(MetricRegistry.name(DownloaderService.class, "startedDownloads"));
   private final Counter failedDownloads =
@@ -257,8 +264,8 @@ public abstract class DownloadCrawlConsumer extends CrawlConsumer {
    * the EML can change on its own.
    *
    * <p>The EML is not kept when the archive is more recent, i.e. both have a Last-Modified and the
-   * archive's is later, so metasync uses the archive's own metadata. When either Last-Modified is
-   * unknown the EML is kept.
+   * archive's is more than {@link #ARCHIVE_NEWER_TOLERANCE_MS} later, so metasync uses the
+   * archive's own metadata. When either Last-Modified is unknown the EML is kept.
    *
    * <p>Failure is not fatal: the data is still processed, but {@link EndpointEml#failedMarker} is
    * written so metasync leaves the registry metadata unchanged for this attempt.
@@ -286,7 +293,7 @@ public abstract class DownloadCrawlConsumer extends CrawlConsumer {
       Long emlLastModified = lastModified(emlFile, downloadStart);
       if (archiveLastModified != null
           && emlLastModified != null
-          && archiveLastModified > emlLastModified) {
+          && archiveLastModified - emlLastModified > ARCHIVE_NEWER_TOLERANCE_MS) {
         LOG.info(
           "Archive of dataset [{}] (Last-Modified {}) is more recent than its EML endpoint "
           + "(Last-Modified {}), using archive metadata instead",
