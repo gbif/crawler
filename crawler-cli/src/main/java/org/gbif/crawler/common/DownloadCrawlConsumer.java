@@ -25,11 +25,14 @@ import org.gbif.utils.HttpUtil;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.URI;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.Date;
 import java.util.UUID;
+
+import javax.annotation.Nullable;
 
 import org.apache.curator.framework.CuratorFramework;
 import org.apache.http.HttpStatus;
@@ -41,6 +44,7 @@ import org.slf4j.MDC;
 import com.codahale.metrics.Counter;
 import com.codahale.metrics.MetricRegistry;
 
+import static org.gbif.crawler.CrawlerCoordinatorServiceImpl.EML_URL_PROPERTY;
 import static org.gbif.crawler.common.ZookeeperUtils.createOrUpdate;
 import static org.gbif.crawler.common.ZookeeperUtils.updateCounter;
 import static org.gbif.crawler.common.ZookeeperUtils.updateDate;
@@ -54,6 +58,13 @@ public abstract class DownloadCrawlConsumer extends CrawlConsumer {
   private static final Logger LOG = LoggerFactory.getLogger(DownloadCrawlConsumer.class);
 
   private static final MetricRegistry METRIC_REGISTRY = new MetricRegistry();
+
+  /**
+   * How much later the archive's Last-Modified must be than the EML endpoint's for the archive
+   * metadata to win. Publishers like the IPT write the EML and the archive in one publication,
+   * with the archive finished seconds to minutes later; that must not count as a newer archive.
+   */
+  static final long ARCHIVE_NEWER_TOLERANCE_MS = 24L * 60 * 60 * 1000;
 
   private final Counter startedDownloads =
     METRIC_REGISTRY.counter(MetricRegistry.name(DownloaderService.class, "startedDownloads"));
@@ -132,6 +143,7 @@ public abstract class DownloadCrawlConsumer extends CrawlConsumer {
       try {
         LOG.info("Start download of archive from {} to {}", crawlJob.getTargetUrl(), localFile);
         Date lastModified = localFile.exists() ? new Date(localFile.lastModified()) : null;
+        long downloadStart = System.currentTimeMillis();
         StatusLine status =
           client.downloadIfModifiedSince(
             crawlJob.getTargetUrl().toURL(), lastModified, downloadFile, true);
@@ -145,12 +157,18 @@ public abstract class DownloadCrawlConsumer extends CrawlConsumer {
 
         if (status.getStatusCode() == HttpStatus.SC_NOT_MODIFIED) {
           if (linkAttemptFile(datasetDirectory, datasetKey, crawlJob, localFile)) {
+            // The archive is unchanged, but a separate EML endpoint may have changed on its own
+            downloadEndpointEml(
+              datasetDirectory, datasetKey, crawlJob, localFile.lastModified());
+            afterNotModified(datasetKey, crawlJob, datasetDirectory, localFile);
             notModified(datasetKey);
           } else {
             duplicateAttempt(datasetKey, crawlJob);
           }
         } else if (HttpUtil.success(status)) {
           if (linkAttemptFile(datasetDirectory, datasetKey, crawlJob, localFile)) {
+            downloadEndpointEml(
+              datasetDirectory, datasetKey, crawlJob, lastModified(localFile, downloadStart));
             afterSuccessfulDownload(datasetKey, crawlJob, localFile);
             success(datasetKey, crawlJob);
           } else {
@@ -224,6 +242,80 @@ public abstract class DownloadCrawlConsumer extends CrawlConsumer {
         + "likely already processed concurrently (e.g. a duplicate queue message)",
         attemptFile, datasetKey, crawlJob.getAttempt());
       return false;
+    }
+  }
+
+  /**
+   * The server's Last-Modified of a file just downloaded to {@code file}, or null if the server
+   * didn't send one. The HTTP client sets the file's modification time from the Last-Modified
+   * header; without the header the file keeps the time it was written, which is not before
+   * {@code downloadStart}.
+   */
+  @Nullable
+  static Long lastModified(File file, long downloadStart) {
+    long lastModified = file.lastModified();
+    return lastModified > 0 && lastModified < downloadStart ? lastModified : null;
+  }
+
+  /**
+   * Downloads the dataset's separate EML endpoint, if the coordinator put one in the crawl job
+   * (DwC-DP and COLDP only), to {@link EndpointEml#file}. Metasync then prefers it over the
+   * metadata in the archive. It is always downloaded, also when the archive was not modified, as
+   * the EML can change on its own.
+   *
+   * <p>The EML is not kept when the archive is more recent, i.e. both have a Last-Modified and the
+   * archive's is more than {@link #ARCHIVE_NEWER_TOLERANCE_MS} later, so metasync uses the
+   * archive's own metadata. When either Last-Modified is unknown the EML is kept.
+   *
+   * <p>Failure is not fatal: the data is still processed, but {@link EndpointEml#failedMarker} is
+   * written so metasync leaves the registry metadata unchanged for this attempt.
+   *
+   * @param archiveLastModified the archive's Last-Modified, null if unknown
+   */
+  void downloadEndpointEml(
+    File datasetDirectory, UUID datasetKey, CrawlJob crawlJob, @Nullable Long archiveLastModified) {
+    String emlUrl = crawlJob.getProperty(EML_URL_PROPERTY);
+    if (emlUrl == null) {
+      return;
+    }
+    File emlFile = EndpointEml.file(datasetDirectory, datasetKey, crawlJob.getAttempt());
+    try {
+      LOG.info("Start download of EML endpoint from {} to {}", emlUrl, emlFile);
+      long downloadStart = System.currentTimeMillis();
+      StatusLine status = client.download(URI.create(emlUrl), emlFile);
+      if (!HttpUtil.success(status)) {
+        LOG.warn(
+          "HTTP {} downloading EML endpoint [{}] for dataset [{}], metadata will not be updated",
+          status.getStatusCode(), emlUrl, datasetKey);
+        emlDownloadFailed(datasetDirectory, datasetKey, crawlJob, emlFile);
+        return;
+      }
+      Long emlLastModified = lastModified(emlFile, downloadStart);
+      if (archiveLastModified != null
+          && emlLastModified != null
+          && archiveLastModified - emlLastModified > ARCHIVE_NEWER_TOLERANCE_MS) {
+        LOG.info(
+          "Archive of dataset [{}] (Last-Modified {}) is more recent than its EML endpoint "
+          + "(Last-Modified {}), using archive metadata instead",
+          datasetKey, new Date(archiveLastModified), new Date(emlLastModified));
+        Files.deleteIfExists(emlFile.toPath());
+      }
+    } catch (Exception e) {
+      LOG.warn(
+        "Failed to download EML endpoint [{}] for dataset [{}], metadata will not be updated",
+        emlUrl, datasetKey, e);
+      emlDownloadFailed(datasetDirectory, datasetKey, crawlJob, emlFile);
+    }
+  }
+
+  private static void emlDownloadFailed(
+    File datasetDirectory, UUID datasetKey, CrawlJob crawlJob, File emlFile) {
+    File marker = EndpointEml.failedMarker(datasetDirectory, datasetKey, crawlJob.getAttempt());
+    try {
+      Files.deleteIfExists(emlFile.toPath());
+      Files.write(marker.toPath(), new byte[0]);
+    } catch (IOException e) {
+      LOG.warn("Unable to clean up EML file {} or write marker {}", emlFile, marker, e);
     }
   }
 
@@ -303,6 +395,16 @@ public abstract class DownloadCrawlConsumer extends CrawlConsumer {
    */
   protected void afterSuccessfulDownload(UUID datasetKey, CrawlJob crawlJob, File localFile)
     throws IOException {}
+
+  /**
+   * Hook called when the archive was not modified, after the dataset's EML endpoint (if any) was
+   * downloaded to {@link EndpointEml#file}. No "download finished" message is sent in this case,
+   * so archive types that take metadata from a separate EML endpoint sync it here.
+   *
+   * <p>Implementations must not throw: the crawl still finishes as not modified.
+   */
+  protected void afterNotModified(
+    UUID datasetKey, CrawlJob crawlJob, File datasetDirectory, File localFile) {}
 
   protected abstract String getSuffix();
 
