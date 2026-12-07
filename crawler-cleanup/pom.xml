@@ -93,6 +93,7 @@
           <archive>
             <manifest>
               <mainClass>org.gbif.cli.Application</mainClass>
+              <addDefaultImplementationEntries>true</addDefaultImplementationEntries>
             </manifest>
           </archive>
           <descriptorRefs>
