@@ -15,6 +15,7 @@ package org.gbif.crawler.coldp.downloader;
 
 import org.gbif.common.messaging.api.MessagePublisher;
 import org.gbif.crawler.coldp.ColDpConfiguration;
+import org.gbif.crawler.common.OkHttpRegistryMetadataClient;
 import org.gbif.crawler.common.crawlserver.CrawlServerBaseService;
 
 import java.util.UUID;
@@ -37,8 +38,13 @@ public class DownloaderService extends CrawlServerBaseService<ColDpConfiguration
   protected QueueConsumer<UUID> newConsumer(
     CuratorFramework curator, MessagePublisher publisher, ColDpConfiguration config) {
     return new ColDpCrawlConsumer(
-        curator, publisher, config.archiveRepository, config.httpTimeout, config.limits,
-        config.hostRestrictions);
+        curator,
+        publisher,
+        config.archiveRepository,
+        config.httpTimeout,
+        config.limits,
+        config.hostRestrictions,
+        new OkHttpRegistryMetadataClient(config.registry));
   }
 
 }

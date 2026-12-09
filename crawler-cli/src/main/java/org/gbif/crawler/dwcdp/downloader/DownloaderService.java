@@ -14,6 +14,7 @@
 package org.gbif.crawler.dwcdp.downloader;
 
 import org.gbif.common.messaging.api.MessagePublisher;
+import org.gbif.crawler.common.OkHttpRegistryMetadataClient;
 import org.gbif.crawler.common.crawlserver.CrawlServerBaseService;
 import org.gbif.crawler.dwcdp.DwcDpConfiguration;
 import org.gbif.registry.ws.client.DatasetClient;
@@ -49,6 +50,7 @@ public class DownloaderService extends CrawlServerBaseService<DwcDpConfiguration
         config.httpTimeout,
         config.registry.newClientBuilder().build(DatasetClient.class),
         config.limits,
-        config.hostRestrictions);
+        config.hostRestrictions,
+        new OkHttpRegistryMetadataClient(config.registry));
   }
 }
